@@ -158,8 +158,8 @@ struct Push {
 
 impl Push {
     fn new(endpoint: Option<String>) -> Result<Self> {
-        // reqwest is built without a default provider; iroh already uses ring.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // reqwest is built without a default provider; iroh already uses aws-lc-rs.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let endpoint = endpoint.and_then(checked_push_url);
         // No redirects: the phone chooses the URL, it must not be able to
         // bounce the host's POST elsewhere. No idle pooled connections: wakes
