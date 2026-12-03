@@ -15,6 +15,8 @@ path = "uniffi-bindgen.rs"
 [dependencies]
 phonetpm-proto.workspace = true
 iroh.workspace = true
+# Only for its prefer-post-quantum feature.
+rustls.workspace = true
 tokio.workspace = true
 parking_lot = "0.12"
 tracing = { version = "0.1", features = ["log"] }
