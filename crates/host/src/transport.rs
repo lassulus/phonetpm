@@ -281,3 +281,37 @@ async fn roundtrip(conn: &Connection, frame: &[u8]) -> Result<Response> {
     .await
     .map_err(|_| anyhow!("timed out waiting for phone"))?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::NamedGroup;
+
+    async fn local_endpoint() -> Endpoint {
+        Endpoint::builder(presets::Minimal)
+            .alpns(vec![proto::ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    fn kx_group(conn: &Connection) -> Option<NamedGroup> {
+        conn.handshake_data()?
+            .downcast::<noq::crypto::rustls::HandshakeData>()
+            .ok()?
+            .negotiated_key_exchange_group
+    }
+
+    #[tokio::test]
+    async fn link_negotiates_x25519mlkem768() {
+        let (server, client) = (local_endpoint().await, local_endpoint().await);
+        let accept = tokio::spawn({
+            let server = server.clone();
+            async move { server.accept().await.unwrap().await.unwrap() }
+        });
+        let conn = client.connect(server.addr(), proto::ALPN).await.unwrap();
+        let incoming = accept.await.unwrap();
+        assert_eq!(kx_group(&conn), Some(NamedGroup::X25519MLKEM768));
+        assert_eq!(kx_group(&incoming), Some(NamedGroup::X25519MLKEM768));
+    }
+}
