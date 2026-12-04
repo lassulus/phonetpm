@@ -44,6 +44,15 @@ pub enum Request {
     Sign { key_id: String, data: Vec<u8>, description: Option<String> },
     Ecdh { key_id: String, peer_public_key: Vec<u8>, description: Option<String> },
     PushEndpoint,
+    Unwrap { key_id: String, stanzas: Vec<Stanza>, description: Option<String> },
+}
+
+/// An age recipient stanza.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Stanza {
+    pub tag: String,
+    pub args: Vec<String>,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -59,6 +68,10 @@ pub enum Response {
     Error { message: String },
     /// UnifiedPush endpoint URL, `None` without a push distributor.
     PushEndpoint { endpoint: Option<String> },
+    /// 16-byte age file key.
+    FileKey { file_key: Vec<u8> },
+    /// Approved, but no stanza decrypted.
+    Undecryptable,
 }
 
 impl From<proto::Request> for Request {
@@ -73,6 +86,14 @@ impl From<proto::Request> for Request {
                 Request::Ecdh { key_id, peer_public_key, description }
             }
             proto::Request::PushEndpoint => Request::PushEndpoint,
+            proto::Request::Unwrap { key_id, stanzas, description } => Request::Unwrap {
+                key_id,
+                stanzas: stanzas
+                    .into_iter()
+                    .map(|s| Stanza { tag: s.tag, args: s.args, body: s.body })
+                    .collect(),
+                description,
+            },
         }
     }
 }
@@ -100,6 +121,8 @@ impl From<Response> for proto::Response {
             Response::UnknownKey => proto::Response::UnknownKey,
             Response::Error { message } => proto::Response::Error(message),
             Response::PushEndpoint { endpoint } => proto::Response::PushEndpoint(endpoint),
+            Response::FileKey { file_key } => proto::Response::FileKey(file_key),
+            Response::Undecryptable => proto::Response::Undecryptable,
         }
     }
 }

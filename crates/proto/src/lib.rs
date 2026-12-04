@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 pub const ALPN: &[u8] = b"phonetpm/1";
 
 /// Upper bound on a single framed message (SSH sign payloads are small; age
-/// ECDH is a single point).
+/// ECDH is a single point, a post-quantum age stanza about 1.6 KiB).
 pub const MAX_FRAME: usize = 64 * 1024;
 
 /// Maximum length (in chars) of a request description shown on the phone.
@@ -115,6 +115,20 @@ pub enum Request {
     /// Asks for the phone's current UnifiedPush endpoint. Hosts send it on
     /// every new connection, as the distributor may change the endpoint.
     PushEndpoint,
+    /// Decrypts the age file key from the first of `stanzas` that opens with
+    /// key `key_id`. The phone does the whole decapsulation and returns only
+    /// the file key ([`Response::FileKey`]). Several stanzas because untagged
+    /// stanzas cannot be matched to a key without decrypting them.
+    /// `description` as for `Ecdh`.
+    Unwrap { key_id: String, stanzas: Vec<Stanza>, description: Option<String> },
+}
+
+/// An age recipient stanza as it appears in a file header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stanza {
+    pub tag: String,
+    pub args: Vec<String>,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +145,10 @@ pub enum Response {
     /// UnifiedPush endpoint URL that wakes the phone when the host POSTs to
     /// it, or `None` if the phone listens permanently (no push distributor).
     PushEndpoint(Option<String>),
+    /// The 16-byte age file key, answering `Unwrap`.
+    FileKey(Vec<u8>),
+    /// The user approved an `Unwrap`, but none of its stanzas decrypted.
+    Undecryptable,
 }
 
 #[derive(Debug)]

@@ -1,8 +1,9 @@
 //! Local control socket: wire-protocol frames over a unix socket. Clients may
 //! send several requests sequentially on one connection; the daemon forwards
-//! each to the phone and answers with one response frame. Only `ListKeys` and
-//! `Ecdh` (the age plugin's needs) are forwarded; anything else could be used
-//! by local processes to get uninformed approvals (signatures, pairing).
+//! each to the phone and answers with one response frame. Only `ListKeys`,
+//! `Ecdh` and `Unwrap` (the age plugin's needs) are forwarded; anything else
+//! could be used by local processes to get uninformed approvals (signatures,
+//! pairing).
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -58,7 +59,7 @@ async fn handle(mut stream: tokio::net::UnixStream, phone: Arc<Phone>) -> Result
     while let Some(body) = read_frame(&mut stream).await? {
         let req: Request = proto::decode(&body)?;
         let resp = match req {
-            Request::ListKeys | Request::Ecdh { .. } => match phone.request(&req).await {
+            Request::ListKeys | Request::Ecdh { .. } | Request::Unwrap { .. } => match phone.request(&req).await {
                 Ok(resp) => resp,
                 Err(e) => {
                     warn!("forwarding control request failed: {e:#}");
