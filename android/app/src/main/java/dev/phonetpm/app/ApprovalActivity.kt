@@ -43,6 +43,7 @@ import uniffi.phonetpm_mobile.Request
 import uniffi.phonetpm_mobile.Response
 import java.security.PrivateKey
 import java.security.Signature
+import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 
 /**
@@ -62,6 +63,8 @@ class ApprovalActivity : FragmentActivity() {
         val pending: PendingRequest,
         val privateKey: PrivateKey?,
         val signature: Signature?,
+        /** Decrypts the identity of an AGE_PQ key once authenticated. */
+        val cipher: Cipher? = null,
     ) {
         /** Set once [BiometricPrompt.cancelAuthentication] was called for it. */
         var cancelled = false
@@ -249,7 +252,8 @@ class ApprovalActivity : FragmentActivity() {
             val signature = (pending.request as? Request.Sign)?.let {
                 Signature.getInstance("SHA256withECDSA").apply { initSign(privateKey) }
             }
-            authenticate(Auth(++generation, pending, privateKey, signature), info)
+            val cipher = (pending.request as? Request.Unwrap)?.let { app.keys.pqCipher(keyId) }
+            authenticate(Auth(++generation, pending, privateKey, signature, cipher), info)
         } catch (e: Exception) {
             RequestBroker.complete(pending, Response.Error(e.message ?: e.toString()))
         }
@@ -260,6 +264,8 @@ class ApprovalActivity : FragmentActivity() {
         try {
             if (auth.signature != null) {
                 prompt.authenticate(info, BiometricPrompt.CryptoObject(auth.signature))
+            } else if (auth.cipher != null) {
+                prompt.authenticate(info, BiometricPrompt.CryptoObject(auth.cipher))
             } else {
                 prompt.authenticate(info)
             }
@@ -293,6 +299,15 @@ class ApprovalActivity : FragmentActivity() {
                         ka.init(auth.privateKey)
                         ka.doPhase(peer, true)
                         Response.SharedSecret(ka.generateSecret())
+                    }
+                }
+                is Request.Unwrap -> {
+                    // Only the Cipher unlocked for this very request may decrypt.
+                    val cipher = result.cryptoObject?.cipher
+                    if (cipher == null || cipher !== auth.cipher) {
+                        Response.Denied
+                    } else {
+                        app.keys.unwrap(r.keyId, r.stanzas, cipher)?.let { Response.FileKey(it) } ?: Response.Undecryptable
                     }
                 }
                 else -> Response.Denied
