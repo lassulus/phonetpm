@@ -42,7 +42,7 @@ class PendingRequest(
     val action: String = when (request) {
         is Request.Pair -> "Pairing"
         is Request.Sign -> "SSH signature"
-        is Request.Ecdh -> "age decrypt"
+        is Request.Ecdh, is Request.Unwrap -> "age decrypt"
         Request.ListKeys, Request.PushEndpoint -> throw IllegalArgumentException("no user decision for $request")
     }
 
@@ -50,6 +50,7 @@ class PendingRequest(
     val description: String? = when (request) {
         is Request.Sign -> request.description
         is Request.Ecdh -> request.description
+        is Request.Unwrap -> request.description
         else -> null
     }?.let { sanitizeText(it, MAX_DESCRIPTION_CHARS) }?.takeIf { it.isNotEmpty() }
 }
@@ -87,6 +88,7 @@ object RequestBroker {
         val keyLabel = when (request) {
             is Request.Sign -> request.keyId
             is Request.Ecdh -> request.keyId
+            is Request.Unwrap -> request.keyId
             else -> null
         }?.let { keyId -> sanitizeText(app.keys.find(keyId)?.label ?: keyId, MAX_NAME_CHARS) }
         val pending = PendingRequest(seq.incrementAndGet(), peerId, hostName, request, keyLabel)
@@ -126,7 +128,7 @@ object RequestBroker {
     }
 
     private fun outcomeOf(response: Response): Outcome = when (response) {
-        is Response.Paired, is Response.Signature, is Response.SharedSecret -> Outcome.Approved
+        is Response.Paired, is Response.Signature, is Response.SharedSecret, is Response.FileKey -> Outcome.Approved
         Response.Denied -> Outcome.Denied
         else -> Outcome.Failed
     }
@@ -197,7 +199,7 @@ object RequestBroker {
                 App.CHANNEL_PAIRING to ctx.getString(R.string.notif_request_pair, pending.host)
             is Request.Sign ->
                 App.CHANNEL_REQUESTS to ctx.getString(R.string.notif_request_sign, pending.keyLabel, pending.host)
-            is Request.Ecdh ->
+            is Request.Ecdh, is Request.Unwrap ->
                 App.CHANNEL_REQUESTS to ctx.getString(R.string.notif_request_ecdh, pending.keyLabel, pending.host)
             Request.ListKeys, Request.PushEndpoint -> return
         }
