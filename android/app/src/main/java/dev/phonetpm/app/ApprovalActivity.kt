@@ -39,10 +39,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import uniffi.phonetpm_mobile.KeyKind
 import uniffi.phonetpm_mobile.Request
 import uniffi.phonetpm_mobile.Response
 import java.security.PrivateKey
 import java.security.Signature
+import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 
 /**
@@ -62,6 +64,8 @@ class ApprovalActivity : FragmentActivity() {
         val pending: PendingRequest,
         val privateKey: PrivateKey?,
         val signature: Signature?,
+        /** Unseals a composite key's seeds when no Keystore key signs. */
+        val cipher: Cipher? = null,
     ) {
         /** Set once [BiometricPrompt.cancelAuthentication] was called for it. */
         var cancelled = false
@@ -228,8 +232,11 @@ class ApprovalActivity : FragmentActivity() {
             is Request.Ecdh -> r.keyId
             else -> return
         }
-        val privateKey = app.keys.find(keyId)?.let { app.keys.privateKey(it.id) }
-        if (privateKey == null) {
+        val meta = app.keys.find(keyId)
+        val privateKey = meta?.let { app.keys.privateKey(it.id) }
+        // Both seeds sealed: no Keystore signing key, the seal Cipher is the CryptoObject.
+        val sealedOnly = meta != null && meta.kind == KeyKind.SSH_MLDSA44_ED25519 && !meta.ed25519Tee
+        if (meta == null || (privateKey == null && !sealedOnly)) {
             RequestBroker.complete(pending, Response.UnknownKey)
             return
         }
@@ -244,9 +251,16 @@ class ApprovalActivity : FragmentActivity() {
             .build()
         try {
             val signature = (pending.request as? Request.Sign)?.let {
-                Signature.getInstance("SHA256withECDSA").apply { initSign(privateKey) }
+                privateKey ?: return@let null
+                val algorithm = if (meta.kind == KeyKind.SSH_MLDSA44_ED25519) "Ed25519" else "SHA256withECDSA"
+                Signature.getInstance(algorithm).apply { initSign(privateKey) }
             }
-            authenticate(Auth(++generation, pending, privateKey, signature), info)
+            val cipher = if (sealedOnly) app.keys.unsealCipher(meta) else null
+            if (sealedOnly && cipher == null) {
+                RequestBroker.complete(pending, Response.UnknownKey)
+                return
+            }
+            authenticate(Auth(++generation, pending, privateKey, signature, cipher), info)
         } catch (e: Exception) {
             RequestBroker.complete(pending, Response.Error(e.message ?: e.toString()))
         }
@@ -255,10 +269,10 @@ class ApprovalActivity : FragmentActivity() {
     private fun authenticate(auth: Auth, info: BiometricPrompt.PromptInfo) {
         active = auth
         try {
-            if (auth.signature != null) {
-                prompt.authenticate(info, BiometricPrompt.CryptoObject(auth.signature))
-            } else {
-                prompt.authenticate(info)
+            when {
+                auth.signature != null -> prompt.authenticate(info, BiometricPrompt.CryptoObject(auth.signature))
+                auth.cipher != null -> prompt.authenticate(info, BiometricPrompt.CryptoObject(auth.cipher))
+                else -> prompt.authenticate(info)
             }
         } catch (e: Exception) {
             active = null
@@ -272,13 +286,27 @@ class ApprovalActivity : FragmentActivity() {
         return try {
             when (val r = auth.pending.request) {
                 is Request.Sign -> {
-                    // Only the Signature unlocked for this very request may sign.
-                    val sig = result.cryptoObject?.signature
-                    if (sig == null || sig !== auth.signature) {
-                        Response.Denied
-                    } else {
-                        sig.update(r.data)
-                        Response.Signature(sig.sign())
+                    // Only the crypto object unlocked for this very request may be used.
+                    val sig = result.cryptoObject?.signature?.takeIf { it === auth.signature }
+                    val cipher = result.cryptoObject?.cipher?.takeIf { it === auth.cipher }
+                    val meta = app.keys.find(r.keyId)
+                    when {
+                        meta == null -> Response.UnknownKey
+                        sig == null && cipher == null -> Response.Denied
+                        meta.kind == KeyKind.SSH_MLDSA44_ED25519 -> {
+                            // With a TEE Ed25519 key, this prompt opened the seal key's auth window.
+                            val unseal = cipher ?: app.keys.unsealCipher(meta)
+                            if (unseal == null) {
+                                Response.UnknownKey
+                            } else {
+                                Response.Signature(app.keys.signComposite(meta, sig, unseal, r.data))
+                            }
+                        }
+                        sig == null -> Response.Denied
+                        else -> {
+                            sig.update(r.data)
+                            Response.Signature(sig.sign())
+                        }
                     }
                 }
                 is Request.Ecdh -> {

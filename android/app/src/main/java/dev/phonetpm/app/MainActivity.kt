@@ -166,7 +166,7 @@ private fun MainScreen(app: App) {
                 scope.launch(Dispatchers.IO) {
                     val msg = try {
                         val meta = app.keys.create(label, kind)
-                        "Created ${meta.label}" + if (meta.strongBox) " (StrongBox)" else ""
+                        "Created ${meta.label} (${app.keys.storage(meta)})"
                     } catch (e: Exception) {
                         "Key creation failed: ${e.message ?: e}"
                     }
@@ -271,9 +271,10 @@ private fun KeysTab(app: App, snackbar: SnackbarHostState) {
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(sanitizeText(key.label, MAX_NAME_CHARS), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    AssistChip(onClick = {}, label = { Text(key.kind.name) })
-                    if (key.strongBox) AssistChip(onClick = {}, label = { Text("StrongBox") })
+                    AssistChip(onClick = {}, label = { Text(if (key.kind == KeyKind.SSH_MLDSA44_ED25519) "SSH PQ" else key.kind.name) })
+                    if (key.strongBox && key.kind != KeyKind.SSH_MLDSA44_ED25519) AssistChip(onClick = {}, label = { Text("StrongBox") })
                 }
+                if (key.kind == KeyKind.SSH_MLDSA44_ED25519) Text(app.keys.storage(key), style = MaterialTheme.typography.bodySmall)
                 Text(fingerprint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
             }
             HorizontalDivider()
@@ -324,6 +325,7 @@ private fun CreateKeyDialog(onDismiss: () -> Unit, onCreate: (String, KeyKind) -
                             when (k) {
                                 KeyKind.SSH -> "SSH (ECDSA P-256 signing)"
                                 KeyKind.AGE -> "age (ECDH P-256 decryption)"
+                                KeyKind.SSH_MLDSA44_ED25519 -> "SSH post-quantum (ML-DSA-44 + Ed25519 signing)"
                             }
                         )
                     }

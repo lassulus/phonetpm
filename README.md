@@ -191,7 +191,7 @@ service's `Sockets=`).
 
 ## Security model
 
-- Private keys never leave the Keystore. SSH keys are per-operation
+- EC private keys never leave the Keystore. SSH keys are per-operation
   biometric-bound (`setUserAuthenticationParameters(0, BIOMETRIC_STRONG)` with a
   `BiometricPrompt.CryptoObject`); the app checks that the authenticated
   `Signature` is the one created for the request being approved. Prompts require
@@ -201,6 +201,19 @@ service's `Sockets=`).
   or the compile SDK used here). The app still prompts for every request; the
   window is only a Keystore-level property. The phone checks that the host's
   ephemeral key is a valid P-256 point before the agreement.
+- `ssh-mldsa44-ed25519` keys (OpenSSH's ML-DSA-44 + Ed25519 composite; both
+  halves must verify) have two private halves. Keystore offers no ML-DSA-44
+  (Android 17 adds only ML-DSA-65/87), so its 32-byte seed is generated in the
+  app and stored AES-256-GCM encrypted under a biometric-bound AES key that is
+  imported into StrongBox (TEE without StrongBox). The Ed25519 half is a TEE
+  Keystore key where KeyMint supports curve 25519 (Android 13+; StrongBox does
+  not); elsewhere its seed is sealed together with the ML-DSA seed. Seeds are
+  decrypted only to sign and zeroed afterwards. One prompt covers both halves:
+  with a TEE Ed25519 key, the prompt's `CryptoObject` is the per-operation
+  Ed25519 `Signature` and the seal key has a 10 s auth window (a prompt takes
+  only one `CryptoObject`); with both seeds sealed, the seal key's `Cipher` is
+  the per-operation `CryptoObject`. The app's key list and `phonetpm keys`
+  show which case applies.
 - Transport identity is the iroh endpoint key (Ed25519, TLS 1.3). The phone
   keeps an allow-list of paired host endpoint ids; unknown peers get `Denied`
   without any UI, except `Pair` inside the pairing window. Approving a pairing
