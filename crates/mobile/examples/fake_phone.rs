@@ -87,6 +87,8 @@ impl Handler for FakePhone {
                 Some(_) => Response::Error { message: "not an agreement key".into() },
                 None => Response::UnknownKey,
             },
+            // No fake key unwraps whole stanzas.
+            Request::Unwrap { .. } => Response::UnknownKey,
         }
     }
 

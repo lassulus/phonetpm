@@ -260,6 +260,8 @@ pub fn response_kind(resp: &Response) -> &'static str {
         Response::UnknownKey => "UnknownKey",
         Response::Error(_) => "Error",
         Response::PushEndpoint(_) => "PushEndpoint",
+        Response::FileKey(_) => "FileKey",
+        Response::Undecryptable => "Undecryptable",
     }
 }
 

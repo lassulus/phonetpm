@@ -29,6 +29,8 @@ class NodeHandler(private val app: App) : Handler {
         Request.PushEndpoint -> Response.PushEndpoint(app.push.endpoint)
         is Request.Sign -> gated(host, request.keyId, request)
         is Request.Ecdh -> gated(host, request.keyId, request)
+        // No key kind unwraps whole stanzas yet.
+        is Request.Unwrap -> Response.UnknownKey
     }
 
     private fun gated(host: PairedHost, keyId: String, request: Request): Response {
