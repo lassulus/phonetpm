@@ -21,6 +21,14 @@ tokio.workspace = true
 parking_lot = "0.12"
 tracing = { version = "0.1", features = ["log"] }
 uniffi = { version = "0.32", features = ["cli"] }
+base64.workspace = true
+# Only the key schedule and AEAD are used; hpke insists on one KEM feature,
+# x25519 is the smallest.
+hpke = { version = "0.15.2", default-features = false, features = ["alloc", "chacha", "hkdfsha2", "x25519"] }
+ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
+sha3 = "0.12"
+subtle = "2.6"
+zeroize = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
@@ -30,3 +38,4 @@ log = "0.4"
 [dev-dependencies]
 p256.workspace = true
 rand.workspace = true
+hpke = { version = "0.15.2", features = ["nistp"] }
