@@ -22,10 +22,13 @@ use tokio::time::Instant;
 
 uniffi::setup_scaffolding!();
 
+pub mod pq;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum KeyKind {
     Ssh,
     Age,
+    AgePq,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -33,7 +36,7 @@ pub struct KeyInfo {
     pub id: String,
     pub label: String,
     pub kind: KeyKind,
-    /// SPKI DER of the P-256 public key.
+    /// See `phonetpm_proto::KeyInfo::public_key`.
     pub public_key: Vec<u8>,
 }
 
@@ -110,6 +113,7 @@ impl From<Response> for proto::Response {
                         kind: match k.kind {
                             KeyKind::Ssh => proto::KeyKind::Ssh,
                             KeyKind::Age => proto::KeyKind::Age,
+                            KeyKind::AgePq => proto::KeyKind::AgePq,
                         },
                         public_key: k.public_key,
                     })
