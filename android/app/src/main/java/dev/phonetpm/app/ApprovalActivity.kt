@@ -295,6 +295,7 @@ class ApprovalActivity : FragmentActivity() {
                         Response.SharedSecret(ka.generateSecret())
                     }
                 }
+                is Request.Unwrap -> app.keys.unwrap(r.keyId, r.stanzas)?.let { Response.FileKey(it) } ?: Response.Undecryptable
                 else -> Response.Denied
             }
         } catch (e: Exception) {

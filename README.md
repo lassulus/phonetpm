@@ -7,7 +7,8 @@ the keys as:
 
 - an **ssh-agent** (`ecdsa-sha2-nistp256`), and
 - an **age plugin** (`age-plugin-phone`, `piv-p256` stanzas — the same format
-  as `age-plugin-yubikey` / `age-plugin-se`).
+  as `age-plugin-yubikey` / `age-plugin-se` — and post-quantum
+  `mlkem768p256tag` stanzas of age's native `age1tagpq` recipients).
 
 Every signature and every decryption asks for a fingerprint on the phone.
 
@@ -82,7 +83,7 @@ access limited to people you would trust with the signing key.
    Linux (or `/tmp/phonetpm-$UID` without it), the per-user temp dir on macOS.
    The daemon and clients refuse the directory unless it is a real directory
    owned by you with mode 0700.
-5. `phonetpm keys` prints the SSH public key line and the age recipient.
+5. `phonetpm keys` prints the SSH public key line and the age recipients.
    `phonetpm identity <label>` prints an age identity file.
 
 ```sh
@@ -91,6 +92,13 @@ ssh host                                     # fingerprint on the phone
 age -r age1phone1... -o secret.age file      # encrypt (no phone needed)
 age -d -i phone.txt secret.age               # fingerprint on the phone
 ```
+
+A key of type "age post-quantum" is a hybrid of ML-KEM-768 and a StrongBox
+P-256 key; decrypting needs both. Its `age1tagpq1...` recipient is native to
+age >= 1.3, so encrypting needs no plugin, and it mixes with other
+post-quantum recipients (`age1pq1...`) but, like those, not with classic ones.
+Use it for new files that must stay confidential against future quantum
+computers; existing `age1phone1...` files keep working with their key.
 
 `age-plugin-phone` must be on `PATH`; it talks to the daemon via
 `control.sock` next to the agent socket (override with `PHONETPM_SOCK`). The
@@ -199,6 +207,12 @@ service's `Sockets=`).
   or the compile SDK used here). The app still prompts for every request; the
   window is only a Keystore-level property. The phone checks that the host's
   ephemeral key is a valid P-256 point before the agreement.
+- The ML-KEM-768 half of a post-quantum age key is a seed stored encrypted
+  with an AES-256-GCM Keystore key (StrongBox when available) that has the
+  same biometric window as the P-256 half, so one fingerprint covers both.
+  The phone decrypts the seed for one unwrap, does both decapsulations and
+  returns only the file key; the app wipes its copies of the seed afterwards.
+  Its P-256 half refuses plain `Ecdh` requests.
 - Transport identity is the iroh endpoint key (Ed25519, TLS 1.3). The phone
   keeps an allow-list of paired host endpoint ids; unknown peers get `Denied`
   without any UI, except `Pair` inside the pairing window. Approving a pairing
