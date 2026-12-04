@@ -187,7 +187,7 @@ class ApprovalActivity : FragmentActivity() {
             h == null -> finish()
             !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) -> Unit
             h.decided -> Unit // leaves the queue shortly
-            h.request is Request.Sign || h.request is Request.Ecdh -> authenticateCrypto(h)
+            h.request is Request.Sign || h.request is Request.Ecdh || h.request is Request.Unwrap -> authenticateCrypto(h)
             else -> Unit // Pair waits for the Approve tap
         }
     }
@@ -226,10 +226,13 @@ class ApprovalActivity : FragmentActivity() {
         val keyId = when (val r = pending.request) {
             is Request.Sign -> r.keyId
             is Request.Ecdh -> r.keyId
+            is Request.Unwrap -> r.keyId
             else -> return
         }
-        val privateKey = app.keys.find(keyId)?.let { app.keys.privateKey(it.id) }
-        if (privateKey == null) {
+        val meta = app.keys.find(keyId)
+        val privateKey = meta?.let { app.keys.privateKey(it.id) }
+        // Unwrap needs no private key here; KeyStoreRepo does the whole unwrap.
+        if (meta == null || (privateKey == null && pending.request !is Request.Unwrap)) {
             RequestBroker.complete(pending, Response.UnknownKey)
             return
         }
@@ -356,7 +359,7 @@ private fun ApprovalScreen(
                     Button(onClick = { onApprove(pending) }) { Text("Approve") }
                 }
             }
-            is Request.Sign, is Request.Ecdh -> {
+            is Request.Sign, is Request.Ecdh, is Request.Unwrap -> {
                 Text(pending.action, style = MaterialTheme.typography.headlineSmall)
                 Spacer(Modifier.height(8.dp))
                 Text(pending.host, style = MaterialTheme.typography.bodyLarge)
