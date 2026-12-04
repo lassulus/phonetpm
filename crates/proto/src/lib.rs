@@ -86,6 +86,9 @@ pub enum KeyKind {
     Ssh,
     /// ECDH P-256 key, exposed as an age `piv-p256` identity.
     Age,
+    /// Hybrid ML-KEM-768 + P-256 age key: an `age1tagpq` recipient
+    /// (`mlkem768p256tag` stanzas, unwrapped with `Request::Unwrap`).
+    AgeTagPq,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +98,9 @@ pub struct KeyInfo {
     /// Human label chosen on the phone.
     pub label: String,
     pub kind: KeyKind,
-    /// SPKI DER of the P-256 public key.
+    /// SPKI DER of the P-256 public key; for `AgeTagPq` the 1249-byte
+    /// `age1tagpq` recipient (ML-KEM-768 encapsulation key || uncompressed
+    /// P-256 point).
     pub public_key: Vec<u8>,
 }
 
