@@ -311,14 +311,14 @@ fn keys() -> Result<()> {
     }
     for key in keys {
         match key.kind {
-            KeyKind::Ssh => {
-                let point = sshagent::spki_to_point(&key.public_key)?;
-                let blob = BASE64_STANDARD.encode(sshagent::key_blob(&point));
-                println!("{} {blob} {}", sshagent::KEY_TYPE, key.label);
+            KeyKind::Ssh | KeyKind::SshMldsa44Ed25519 => {
+                let (key_type, blob) = sshagent::public_key(&key)?;
+                println!("# {}: {}", key.label, key.storage);
+                println!("{key_type} {} {}", BASE64_STANDARD.encode(blob), key.label);
             }
             KeyKind::Age => {
                 let recipient = Recipient::from_spki(&key.public_key)?;
-                println!("{}  {} ({})", recipient.encode(), key.label, key.id);
+                println!("{}  {} ({}, {})", recipient.encode(), key.label, key.id, key.storage);
             }
         }
     }

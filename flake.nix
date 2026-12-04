@@ -45,6 +45,9 @@
           fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
         };
         cargoLock.lockFile = ./Cargo.lock;
+        # aws-lc-sys links the system aws-lc (nixpkgs sets AWS_LC_SYS_USE_SYSTEM=1).
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.aws-lc ];
         cargoBuildFlags = [ "-p" "phonetpm" ];
         cargoTestFlags = [ "-p" "phonetpm" ];
         meta = {

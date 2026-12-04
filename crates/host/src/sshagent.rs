@@ -1,10 +1,10 @@
 //! ssh-agent protocol (draft-miller-ssh-agent) over a unix socket, backed by
-//! the phone's `Ssh` keys.
+//! the phone's SSH keys.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use p256::ecdsa::Signature;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::pkcs8::DecodePublicKey;
@@ -18,6 +18,9 @@ use crate::transport::{response_kind, Phone};
 
 pub const KEY_TYPE: &str = "ecdsa-sha2-nistp256";
 const CURVE: &str = "nistp256";
+pub const MLDSA44_ED25519: &str = "ssh-mldsa44-ed25519";
+const MLDSA44_ED25519_PK_LEN: usize = 1312 + 32;
+const MLDSA44_ED25519_SIG_LEN: usize = 2420 + 64;
 
 const SSH_AGENT_FAILURE: u8 = 5;
 const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
@@ -84,6 +87,35 @@ pub fn der_to_ssh_signature(der: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// SSH key type and public key blob of a phone signing key. For
+/// `ssh-mldsa44-ed25519`: `string type || string(mldsa_pk || ed25519_pk)`.
+pub fn public_key(key: &KeyInfo) -> Result<(&'static str, Vec<u8>)> {
+    match key.kind {
+        KeyKind::Ssh => Ok((KEY_TYPE, key_blob(&spki_to_point(&key.public_key)?))),
+        KeyKind::SshMldsa44Ed25519 => {
+            ensure!(key.public_key.len() == MLDSA44_ED25519_PK_LEN, "bad composite key length");
+            let mut out = Vec::with_capacity(8 + MLDSA44_ED25519.len() + MLDSA44_ED25519_PK_LEN);
+            put_string(&mut out, MLDSA44_ED25519.as_bytes());
+            put_string(&mut out, &key.public_key);
+            Ok((MLDSA44_ED25519, out))
+        }
+        KeyKind::Age => bail!("not an SSH key"),
+    }
+}
+
+/// Phone signature → SSH signature blob. For `ssh-mldsa44-ed25519`:
+/// `string type || string(mldsa_sig || ed25519_sig)`.
+fn ssh_signature(kind: KeyKind, sig: &[u8]) -> Result<Vec<u8>> {
+    if kind != KeyKind::SshMldsa44Ed25519 {
+        return der_to_ssh_signature(sig);
+    }
+    ensure!(sig.len() == MLDSA44_ED25519_SIG_LEN, "bad composite signature length");
+    let mut out = Vec::with_capacity(8 + MLDSA44_ED25519.len() + sig.len());
+    put_string(&mut out, MLDSA44_ED25519.as_bytes());
+    put_string(&mut out, sig);
+    Ok(out)
+}
+
 /// Parses `string key_blob || string data || uint32 flags`.
 fn parse_sign_request(mut payload: &[u8]) -> Option<(&[u8], &[u8])> {
     let blob = get_string(&mut payload)?;
@@ -135,15 +167,16 @@ fn identities_answer(keys: &[(Vec<u8>, String)]) -> Vec<u8> {
 
 struct CachedKey {
     id: String,
+    kind: KeyKind,
     blob: Vec<u8>,
     label: String,
 }
 
 fn cache_entries(keys: Vec<KeyInfo>) -> Vec<CachedKey> {
     keys.into_iter()
-        .filter(|k| k.kind == KeyKind::Ssh)
-        .filter_map(|k| match spki_to_point(&k.public_key) {
-            Ok(point) => Some(CachedKey { id: k.id, blob: key_blob(&point), label: k.label }),
+        .filter(|k| k.kind != KeyKind::Age)
+        .filter_map(|k| match public_key(&k) {
+            Ok((_, blob)) => Some(CachedKey { id: k.id, kind: k.kind, blob, label: k.label }),
             Err(e) => {
                 warn!(key = %k.id, "skipping key with unparsable public key: {e}");
                 None
@@ -162,7 +195,7 @@ impl Agent {
         Self { phone, cache: Mutex::new(None) }
     }
 
-    /// Cached `Ssh` keys, refreshed from the phone after [`CACHE_TTL`] or when
+    /// Cached SSH keys, refreshed from the phone after [`CACHE_TTL`] or when
     /// `force` is set. Failures are not cached.
     async fn keys(&self, force: bool) -> Result<Arc<Vec<CachedKey>>> {
         let mut cache = self.cache.lock().await;
@@ -182,9 +215,9 @@ impl Agent {
         Ok(keys)
     }
 
-    async fn find_key(&self, blob: &[u8]) -> Result<Option<(String, String)>> {
+    async fn find_key(&self, blob: &[u8]) -> Result<Option<(String, String, KeyKind)>> {
         let hit = |keys: &[CachedKey]| {
-            keys.iter().find(|k| k.blob == blob).map(|k| (k.id.clone(), k.label.clone()))
+            keys.iter().find(|k| k.blob == blob).map(|k| (k.id.clone(), k.label.clone(), k.kind))
         };
         if let Some(found) = hit(&self.keys(false).await?) {
             return Ok(Some(found));
@@ -210,18 +243,18 @@ impl Agent {
             SSH_AGENTC_SIGN_REQUEST => {
                 let (blob, data) =
                     parse_sign_request(payload).ok_or_else(|| anyhow!("malformed sign request"))?;
-                let (key_id, label) =
+                let (key_id, label, key_kind) =
                     self.find_key(blob).await?.ok_or_else(|| anyhow!("unknown key in sign request"))?;
                 info!(key = %label, "requesting signature from phone");
                 let req = Request::Sign { key_id, data: data.to_vec(), description: describe(data) };
-                let der = match self.phone.request(&req).await? {
-                    Response::Signature(der) => der,
+                let sig = match self.phone.request(&req).await? {
+                    Response::Signature(sig) => sig,
                     Response::Denied => bail!("phone denied the signature"),
                     Response::UnknownKey => bail!("phone no longer has key {label}"),
                     other => bail!("unexpected response to Sign: {}", response_kind(&other)),
                 };
                 let mut out = vec![SSH_AGENT_SIGN_RESPONSE];
-                put_string(&mut out, &der_to_ssh_signature(&der)?);
+                put_string(&mut out, &ssh_signature(key_kind, &sig)?);
                 Ok(out)
             }
             other => bail!("unsupported agent message type {other}"),
@@ -404,5 +437,39 @@ mod tests {
         assert_eq!(parse_sign_request(&payload), Some((&b"blob"[..], &b"data"[..])));
         assert_eq!(parse_sign_request(&payload[..payload.len() - 1]), None);
         assert_eq!(parse_sign_request(&payload[..5]), None);
+    }
+
+    #[test]
+    fn mldsa44_ed25519_blobs_match_openssh() {
+        use base64::prelude::*;
+        // OpenSSH 10.6p2 regress/unittests/sshsig/testdata.
+        let line = include_str!("../../mobile/testdata/mldsa44-ed25519.pub");
+        let mut fields = line.split(' ');
+        assert_eq!(fields.next().unwrap(), MLDSA44_ED25519);
+        let b64 = fields.next().unwrap();
+        let openssh_blob = BASE64_STANDARD.decode(b64).unwrap();
+        let mut buf = openssh_blob.as_slice();
+        assert_eq!(get_string(&mut buf).unwrap(), MLDSA44_ED25519.as_bytes());
+        let pk = get_string(&mut buf).unwrap().to_vec();
+        assert!(buf.is_empty());
+
+        let key = KeyInfo {
+            id: "k".into(),
+            label: "l".into(),
+            kind: KeyKind::SshMldsa44Ed25519,
+            public_key: pk,
+            storage: String::new(),
+        };
+        let (key_type, blob) = public_key(&key).unwrap();
+        assert_eq!(key_type, MLDSA44_ED25519);
+        assert_eq!(BASE64_STANDARD.encode(blob), b64);
+
+        let raw: Vec<u8> = (0..MLDSA44_ED25519_SIG_LEN).map(|i| i as u8).collect();
+        let sig = ssh_signature(KeyKind::SshMldsa44Ed25519, &raw).unwrap();
+        let mut buf = sig.as_slice();
+        assert_eq!(get_string(&mut buf).unwrap(), MLDSA44_ED25519.as_bytes());
+        assert_eq!(get_string(&mut buf).unwrap(), raw);
+        assert!(buf.is_empty());
+        assert!(ssh_signature(KeyKind::SshMldsa44Ed25519, &raw[1..]).is_err());
     }
 }
