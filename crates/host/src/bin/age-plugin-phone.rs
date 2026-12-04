@@ -1,5 +1,6 @@
 //! age plugin: encrypts to `age1phone1…` recipients locally and decrypts
-//! `AGE-PLUGIN-PHONE-1…` identities through the phonetpm daemon.
+//! `AGE-PLUGIN-PHONE-1…` identities (`piv-p256` and, for `age1pq`
+//! recipients, `mlkem768x25519` stanzas) through the phonetpm daemon.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -9,7 +10,7 @@ use age_core::secrecy::ExposeSecret;
 use age_plugin::{identity, recipient, run_state_machine, Callbacks, PluginHandler};
 use clap::Parser;
 
-use phonetpm::agekey::{Identity, ParsedStanza, Recipient, PLUGIN_NAME};
+use phonetpm::agekey::{self, PhoneIdentity, PhoneStanza, Recipient, PLUGIN_NAME};
 use phonetpm::control;
 use phonetpm::proto::{self, Request, Response};
 use phonetpm::transport::response_kind;
@@ -85,8 +86,14 @@ impl recipient::RecipientPluginV1 for RecipientPlugin {
                 message: format!("unknown identity type AGE-PLUGIN-{}-", plugin_name.to_uppercase()),
             });
         }
-        let id = Identity::from_bytes(bytes)
+        let id = PhoneIdentity::from_bytes(bytes)
             .map_err(|e| recipient::Error::Identity { index, message: e.to_string() })?;
+        let PhoneIdentity::P256(id) = id else {
+            return Err(recipient::Error::Identity {
+                index,
+                message: "encrypt to the key's age1pq recipient instead (see `phonetpm keys`)".into(),
+            });
+        };
         self.recipients.push(id.recipient().clone());
         Ok(())
     }
@@ -109,7 +116,7 @@ impl recipient::RecipientPluginV1 for RecipientPlugin {
 
 #[derive(Default)]
 struct IdentityPlugin {
-    identities: Vec<Identity>,
+    identities: Vec<PhoneIdentity>,
 }
 
 /// Why the plugin stops asking the phone for the rest of this invocation:
@@ -168,37 +175,55 @@ impl Attempts {
 }
 
 impl IdentityPlugin {
-    /// Asks the phone for the ECDH result and unwraps the stanza. Sets `halt`
-    /// when the phone refused or an approved result did not decrypt.
+    /// Asks the phone for the ECDH result (`piv-p256`) or the file key
+    /// (`mlkem768x25519`: from any of the file's such stanzas) and unwraps the
+    /// stanza. Sets `halt` when the phone refused or an approved request did
+    /// not decrypt.
     fn unwrap(
         &self,
         daemon: &mut control::Client,
         halt: &mut Option<Halt>,
         callbacks: &mut impl Callbacks<identity::Error>,
         ident_index: usize,
-        stanza: &ParsedStanza,
+        stanza: &PhoneStanza,
+        file: &[Stanza],
     ) -> Result<FileKey, identity::Error> {
         let ident = &self.identities[ident_index];
         let error = |message: String| identity::Error::Identity { index: ident_index, message };
         let _ = callbacks.message("Confirm on your phone to unlock the file key");
-        let req = Request::Ecdh {
-            key_id: ident.key_id().to_owned(),
-            peer_public_key: stanza.ephemeral_spki(),
-            description: description(),
+        let key_id = ident.key_id().to_owned();
+        let req = match stanza {
+            PhoneStanza::P256(s) => {
+                Request::Ecdh { key_id, peer_public_key: s.ephemeral_spki(), description: description() }
+            }
+            PhoneStanza::Pq(_) => {
+                Request::Unwrap { key_id, stanzas: agekey::pq_candidates(file), description: description() }
+            }
         };
-        let shared = match daemon.request(&req).map_err(|e| error(e.to_string()))? {
-            Response::SharedSecret(x) => Zeroizing::new(x),
-            Response::Denied => {
+        let unwrapped = match (daemon.request(&req).map_err(|e| error(e.to_string()))?, ident, stanza) {
+            (Response::SharedSecret(x), PhoneIdentity::P256(i), PhoneStanza::P256(s)) => {
+                i.unwrap(s, &Zeroizing::new(x))
+            }
+            (Response::FileKey(k), PhoneIdentity::Pq(_), PhoneStanza::Pq(_)) => agekey::file_key(&Zeroizing::new(k)),
+            (Response::Undecryptable, ..) => {
+                *halt = Some(Halt::Malformed);
+                return Err(error(
+                    "no mlkem768x25519 stanza of the file opened with this key (not encrypted to it, or \
+                     malformed); no further requests will be sent"
+                        .into(),
+                ));
+            }
+            (Response::Denied, ..) => {
                 *halt = Some(Halt::Denied);
                 return Err(error("the phone denied the request (declined, or host not paired)".into()));
             }
-            Response::UnknownKey => {
+            (Response::UnknownKey, ..) => {
                 return Err(error(format!("the phone has no key {:?}", ident.key_id())))
             }
-            Response::Error(e) => return Err(error(format!("phonetpm daemon: {e}"))),
-            other => return Err(error(format!("unexpected response {}", response_kind(&other)))),
+            (Response::Error(e), ..) => return Err(error(format!("phonetpm daemon: {e}"))),
+            (other, ..) => return Err(error(format!("unexpected response {}", response_kind(&other)))),
         };
-        ident.unwrap(stanza, &shared).map_err(|e| {
+        unwrapped.map_err(|e| {
             *halt = Some(Halt::Malformed);
             error(format!("malformed file: approved request did not decrypt the stanza ({e}); no further requests will be sent"))
         })
@@ -221,7 +246,7 @@ impl identity::IdentityPluginV1 for IdentityPlugin {
                 message: format!("unknown identity type AGE-PLUGIN-{}-", plugin_name.to_uppercase()),
             });
         }
-        let id = Identity::from_bytes(bytes)
+        let id = PhoneIdentity::from_bytes(bytes)
             .map_err(|e| identity::Error::Identity { index, message: e.to_string() })?;
         self.identities.push(id);
         Ok(())
@@ -241,7 +266,7 @@ impl identity::IdentityPluginV1 for IdentityPlugin {
             let mut errors = Vec::new();
             let mut file_key = None;
             for (stanza_index, stanza) in stanzas.iter().enumerate() {
-                let parsed = match ParsedStanza::parse(stanza) {
+                let parsed = match PhoneStanza::parse(stanza) {
                     Ok(Some(p)) => p,
                     Ok(None) => continue,
                     Err(e) => {
@@ -263,7 +288,7 @@ impl identity::IdentityPluginV1 for IdentityPlugin {
                     });
                     break;
                 }
-                match attempts.record(ident_index, parsed.ephemeral_spki()) {
+                match attempts.record(ident_index, parsed.ephemeral()) {
                     Attempt::New => {}
                     // The earlier attempt's error is already recorded.
                     Attempt::AskedInFile => continue,
@@ -286,7 +311,7 @@ impl identity::IdentityPluginV1 for IdentityPlugin {
                         }
                     },
                 };
-                match self.unwrap(client, &mut halt, &mut callbacks, ident_index, &parsed) {
+                match self.unwrap(client, &mut halt, &mut callbacks, ident_index, &parsed, &stanzas) {
                     Ok(fk) => {
                         file_key = Some(fk);
                         break;

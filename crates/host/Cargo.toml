@@ -43,3 +43,5 @@ rustls.workspace = true
 [dev-dependencies]
 # iroh's QUIC stack, for the TLS handshake data in tests.
 noq = { version = "1.3", default-features = false, features = ["rustls"] }
+# Seals age1pq stanzas the way age does, and opens them like the phone.
+hpke = { version = "0.15.2", features = ["hkdfsha2"] }
