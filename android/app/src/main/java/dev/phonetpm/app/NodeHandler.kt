@@ -1,8 +1,10 @@
 package dev.phonetpm.app
 
 import uniffi.phonetpm_mobile.Handler
+import uniffi.phonetpm_mobile.KeyKind
 import uniffi.phonetpm_mobile.Request
 import uniffi.phonetpm_mobile.Response
+import uniffi.phonetpm_mobile.pqStanzasValid
 
 /**
  * Invoked by the Rust node on a worker thread. Enforces pairing and key
@@ -29,12 +31,17 @@ class NodeHandler(private val app: App) : Handler {
         Request.PushEndpoint -> Response.PushEndpoint(app.push.endpoint)
         is Request.Sign -> gated(host, request.keyId, request)
         is Request.Ecdh -> gated(host, request.keyId, request)
+        is Request.Unwrap -> gated(host, request.keyId, request)
     }
 
     private fun gated(host: PairedHost, keyId: String, request: Request): Response {
-        if (app.keys.find(keyId) == null) return Response.UnknownKey
+        val key = app.keys.find(keyId) ?: return Response.UnknownKey
         if (request is Request.Ecdh && app.keys.ecdhPeerKey(keyId, request.peerPublicKey) == null) {
             return Response.Error("peer key is not an uncompressed P-256 point on the curve")
+        }
+        if (request is Request.Unwrap && key.kind != KeyKind.AGE_PQ) return Response.Error("not a post-quantum age key")
+        if (request is Request.Unwrap && !pqStanzasValid(request.stanzas)) {
+            return Response.Error("malformed mlkem768x25519 stanza")
         }
         val response = RequestBroker.submit(app, host.peerId, sanitizeText(host.hostName, MAX_NAME_CHARS), request)
         // The user may have removed the host while deciding; it gets nothing then.

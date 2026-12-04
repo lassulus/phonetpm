@@ -43,6 +43,7 @@ import uniffi.phonetpm_mobile.Request
 import uniffi.phonetpm_mobile.Response
 import java.security.PrivateKey
 import java.security.Signature
+import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 
 /**
@@ -62,6 +63,8 @@ class ApprovalActivity : FragmentActivity() {
         val pending: PendingRequest,
         val privateKey: PrivateKey?,
         val signature: Signature?,
+        /** Decrypts the identity of an AGE_PQ key once authenticated. */
+        val cipher: Cipher? = null,
     ) {
         /** Set once [BiometricPrompt.cancelAuthentication] was called for it. */
         var cancelled = false
@@ -187,7 +190,7 @@ class ApprovalActivity : FragmentActivity() {
             h == null -> finish()
             !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) -> Unit
             h.decided -> Unit // leaves the queue shortly
-            h.request is Request.Sign || h.request is Request.Ecdh -> authenticateCrypto(h)
+            h.request is Request.Sign || h.request is Request.Ecdh || h.request is Request.Unwrap -> authenticateCrypto(h)
             else -> Unit // Pair waits for the Approve tap
         }
     }
@@ -226,10 +229,13 @@ class ApprovalActivity : FragmentActivity() {
         val keyId = when (val r = pending.request) {
             is Request.Sign -> r.keyId
             is Request.Ecdh -> r.keyId
+            is Request.Unwrap -> r.keyId
             else -> return
         }
-        val privateKey = app.keys.find(keyId)?.let { app.keys.privateKey(it.id) }
-        if (privateKey == null) {
+        val meta = app.keys.find(keyId)
+        val privateKey = meta?.let { app.keys.privateKey(it.id) }
+        // Unwrap needs no private key here; KeyStoreRepo does the whole unwrap.
+        if (meta == null || (privateKey == null && pending.request !is Request.Unwrap)) {
             RequestBroker.complete(pending, Response.UnknownKey)
             return
         }
@@ -246,7 +252,8 @@ class ApprovalActivity : FragmentActivity() {
             val signature = (pending.request as? Request.Sign)?.let {
                 Signature.getInstance("SHA256withECDSA").apply { initSign(privateKey) }
             }
-            authenticate(Auth(++generation, pending, privateKey, signature), info)
+            val cipher = (pending.request as? Request.Unwrap)?.let { app.keys.pqCipher(keyId) }
+            authenticate(Auth(++generation, pending, privateKey, signature, cipher), info)
         } catch (e: Exception) {
             RequestBroker.complete(pending, Response.Error(e.message ?: e.toString()))
         }
@@ -257,6 +264,8 @@ class ApprovalActivity : FragmentActivity() {
         try {
             if (auth.signature != null) {
                 prompt.authenticate(info, BiometricPrompt.CryptoObject(auth.signature))
+            } else if (auth.cipher != null) {
+                prompt.authenticate(info, BiometricPrompt.CryptoObject(auth.cipher))
             } else {
                 prompt.authenticate(info)
             }
@@ -290,6 +299,15 @@ class ApprovalActivity : FragmentActivity() {
                         ka.init(auth.privateKey)
                         ka.doPhase(peer, true)
                         Response.SharedSecret(ka.generateSecret())
+                    }
+                }
+                is Request.Unwrap -> {
+                    // Only the Cipher unlocked for this very request may decrypt.
+                    val cipher = result.cryptoObject?.cipher
+                    if (cipher == null || cipher !== auth.cipher) {
+                        Response.Denied
+                    } else {
+                        app.keys.unwrap(r.keyId, r.stanzas, cipher)?.let { Response.FileKey(it) } ?: Response.Undecryptable
                     }
                 }
                 else -> Response.Denied
@@ -356,7 +374,7 @@ private fun ApprovalScreen(
                     Button(onClick = { onApprove(pending) }) { Text("Approve") }
                 }
             }
-            is Request.Sign, is Request.Ecdh -> {
+            is Request.Sign, is Request.Ecdh, is Request.Unwrap -> {
                 Text(pending.action, style = MaterialTheme.typography.headlineSmall)
                 Spacer(Modifier.height(8.dp))
                 Text(pending.host, style = MaterialTheme.typography.bodyLarge)

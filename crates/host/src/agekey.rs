@@ -1,6 +1,7 @@
-//! age recipient/identity encodings and the `piv-p256` stanza (the format used
-//! by age-plugin-yubikey and Secure Enclave plugins, so files are
-//! interoperable across those hardware backends).
+//! age recipient/identity encodings and the stanzas the phone unwraps:
+//! `piv-p256` (the format used by age-plugin-yubikey and Secure Enclave
+//! plugins, so files are interoperable across those hardware backends) and
+//! age's native post-quantum `mlkem768x25519` (`age1pq` recipients).
 
 use age_core::format::{FileKey, Stanza, FILE_KEY_BYTES};
 use age_core::primitives::{aead_decrypt, aead_encrypt, hkdf};
@@ -14,6 +15,8 @@ use p256::PublicKey;
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
+
+use crate::proto;
 
 pub const PLUGIN_NAME: &str = "phone";
 pub const RECIPIENT_HRP: &str = "age1phone";
@@ -201,10 +204,171 @@ impl ParsedStanza {
     }
 }
 
+/// age's native post-quantum recipients: an X-Wing (ML-KEM-768 + X25519)
+/// public key. age 1.3 encrypts to them itself; the phone holds the identity.
+pub const PQ_RECIPIENT_HRP: &str = "age1pq";
+const PQ_STANZA_TAG: &str = "mlkem768x25519";
+const PQ_RECIPIENT_BYTES: usize = 1216;
+const PQ_ENC_BYTES: usize = 1120;
+/// First payload byte of a [`PqIdentity`]; never a SEC1 point prefix.
+const PQ_IDENTITY_TYPE: u8 = 0x00;
+
+/// The `age1pq1…` recipient of an `AgePq` key's `KeyInfo::public_key`.
+pub fn pq_recipient(public_key: &[u8]) -> Result<String> {
+    if public_key.len() != PQ_RECIPIENT_BYTES {
+        bail!("expected a {PQ_RECIPIENT_BYTES}-byte age1pq recipient, got {} bytes", public_key.len());
+    }
+    Ok(bech32::encode(PQ_RECIPIENT_HRP, public_key.to_base32(), Variant::Bech32).expect("valid hrp"))
+}
+
+/// An `mlkem768x25519` key on the phone. Encoded as `AGE-PLUGIN-PHONE-1…`
+/// like [`Identity`]; the payload is [`PQ_IDENTITY_TYPE`] and the phone-side
+/// key id. The stanzas carry no recipient tag, so any `mlkem768x25519`
+/// stanza may be for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqIdentity {
+    key_id: String,
+}
+
+impl PqIdentity {
+    pub fn new(key_id: String) -> Self {
+        Self { key_id }
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let [PQ_IDENTITY_TYPE, id @ ..] = bytes else { bail!("not a post-quantum identity") };
+        if id.is_empty() {
+            bail!("identity payload too short");
+        }
+        let key_id = std::str::from_utf8(id).map_err(|_| anyhow!("key id is not UTF-8"))?;
+        Ok(Self::new(key_id.to_owned()))
+    }
+
+    pub fn encode(&self) -> String {
+        let payload = [&[PQ_IDENTITY_TYPE][..], self.key_id.as_bytes()].concat();
+        bech32::encode(IDENTITY_HRP, payload.to_base32(), Variant::Bech32)
+            .expect("valid hrp")
+            .to_uppercase()
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+}
+
+/// A well-formed `mlkem768x25519` stanza.
+pub struct PqStanza {
+    enc: Vec<u8>,
+    body: Vec<u8>,
+}
+
+impl PqStanza {
+    /// `Ok(None)` for stanzas of other types; `Err` for a malformed one
+    /// (C2SP age: one 1120-byte encapsulated key in canonical base64, a
+    /// 32-byte body).
+    pub fn parse(stanza: &Stanza) -> Result<Option<Self>> {
+        if stanza.tag != PQ_STANZA_TAG {
+            return Ok(None);
+        }
+        let [enc] = stanza.args.as_slice() else {
+            bail!("{PQ_STANZA_TAG} stanza must have exactly one argument");
+        };
+        let enc = BASE64_STANDARD_NO_PAD.decode(enc).map_err(|_| anyhow!("invalid encapsulated key encoding"))?;
+        if enc.len() != PQ_ENC_BYTES {
+            bail!("encapsulated key must be {PQ_ENC_BYTES} bytes, got {}", enc.len());
+        }
+        if stanza.body.len() != FILE_KEY_BYTES + 16 {
+            bail!("invalid {PQ_STANZA_TAG} stanza body length {}", stanza.body.len());
+        }
+        Ok(Some(Self { enc, body: stanza.body.clone() }))
+    }
+
+    fn to_proto(&self) -> proto::Stanza {
+        proto::Stanza {
+            tag: PQ_STANZA_TAG.to_owned(),
+            args: vec![BASE64_STANDARD_NO_PAD.encode(&self.enc)],
+            body: self.body.clone(),
+        }
+    }
+}
+
+/// The well-formed `mlkem768x25519` stanzas of a file, for one
+/// `Request::Unwrap`: which one is for the key shows only by decrypting.
+pub fn pq_candidates(stanzas: &[Stanza]) -> Vec<proto::Stanza> {
+    stanzas.iter().filter_map(|s| PqStanza::parse(s).ok().flatten()).map(|s| s.to_proto()).collect()
+}
+
+/// Any identity `age-plugin-phone` decrypts with.
+pub enum PhoneIdentity {
+    P256(Identity),
+    Pq(PqIdentity),
+}
+
+impl PhoneIdentity {
+    /// From the raw payload of an `AGE-PLUGIN-PHONE-` bech32 string.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        match bytes.first() {
+            Some(&PQ_IDENTITY_TYPE) => PqIdentity::from_bytes(bytes).map(Self::Pq),
+            _ => Identity::from_bytes(bytes).map(Self::P256),
+        }
+    }
+
+    pub fn key_id(&self) -> &str {
+        match self {
+            Self::P256(i) => i.key_id(),
+            Self::Pq(i) => i.key_id(),
+        }
+    }
+
+    pub fn matches(&self, stanza: &PhoneStanza) -> bool {
+        match (self, stanza) {
+            (Self::P256(i), PhoneStanza::P256(s)) => i.matches(s),
+            (Self::Pq(_), PhoneStanza::Pq(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Any stanza `age-plugin-phone` unwraps.
+pub enum PhoneStanza {
+    P256(ParsedStanza),
+    Pq(PqStanza),
+}
+
+impl PhoneStanza {
+    /// `Ok(None)` for stanzas of other types; `Err` for malformed ones.
+    pub fn parse(stanza: &Stanza) -> Result<Option<Self>> {
+        if let Some(s) = ParsedStanza::parse(stanza)? {
+            return Ok(Some(Self::P256(s)));
+        }
+        Ok(PqStanza::parse(stanza)?.map(Self::Pq))
+    }
+
+    /// The sender's ephemeral (encapsulated) key.
+    pub fn ephemeral(&self) -> Vec<u8> {
+        match self {
+            Self::P256(s) => s.ephemeral_spki(),
+            Self::Pq(s) => s.enc.clone(),
+        }
+    }
+}
+
+/// A file key as returned by the phone for `Request::Unwrap`.
+pub fn file_key(bytes: &[u8]) -> Result<FileKey> {
+    if bytes.len() != FILE_KEY_BYTES {
+        bail!("expected a {FILE_KEY_BYTES}-byte file key, got {} bytes", bytes.len());
+    }
+    Ok(FileKey::init_with_mut(|fk| fk.copy_from_slice(bytes)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use age_core::secrecy::ExposeSecret;
+    use hpke::aead::ChaCha20Poly1305;
+    use hpke::kdf::HkdfSha256;
+    use hpke::kem::XWingRejectNonContrib;
+    use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, Serializable};
     use p256::SecretKey;
 
     fn phone_key() -> (SecretKey, Recipient) {
@@ -274,5 +438,79 @@ mod tests {
         let mut bad = recipient.wrap(&file_key);
         bad.args.pop();
         assert!(ParsedStanza::parse(&bad).is_err());
+    }
+
+    /// What age does to encrypt to an `age1pq` recipient.
+    fn pq_wrap(recipient: &[u8], file_key: &[u8; FILE_KEY_BYTES]) -> Stanza {
+        let pk = <XWingRejectNonContrib as hpke::Kem>::PublicKey::from_bytes(recipient).unwrap();
+        let info = b"age-encryption.org/mlkem768x25519";
+        let (enc, body) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, XWingRejectNonContrib>(
+            &OpModeS::Base,
+            &pk,
+            info,
+            file_key,
+            b"",
+        )
+        .unwrap();
+        Stanza { tag: PQ_STANZA_TAG.into(), args: vec![BASE64_STANDARD_NO_PAD.encode(enc.to_bytes())], body }
+    }
+
+    /// What the phone does for `Request::Unwrap`.
+    fn phone_unwrap(
+        sk: &<XWingRejectNonContrib as hpke::Kem>::PrivateKey,
+        stanzas: &[proto::Stanza],
+    ) -> Option<Vec<u8>> {
+        stanzas.iter().find_map(|s| {
+            let enc = BASE64_STANDARD_NO_PAD.decode(&s.args[0]).ok()?;
+            let enc = <XWingRejectNonContrib as hpke::Kem>::EncappedKey::from_bytes(&enc).ok()?;
+            hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, XWingRejectNonContrib>(
+                &OpModeR::Base,
+                sk,
+                &enc,
+                b"age-encryption.org/mlkem768x25519",
+                &s.body,
+                b"",
+            )
+            .ok()
+        })
+    }
+
+    #[test]
+    fn pq_wrap_unwrap_round_trip() {
+        let (sk, pk) = XWingRejectNonContrib::gen_keypair();
+        let recipient = pk.to_bytes().to_vec();
+        let encoded = pq_recipient(&recipient).unwrap();
+        assert!(encoded.starts_with("age1pq1"), "{encoded}");
+        assert_eq!(bech32_decode(&encoded, PQ_RECIPIENT_HRP).unwrap(), recipient);
+
+        let encoded = PqIdentity::new("phonetpm-age-3f2a".into()).encode();
+        assert!(encoded.starts_with("AGE-PLUGIN-PHONE-1"), "{encoded}");
+        let identity = PhoneIdentity::from_bytes(&bech32_decode(&encoded, IDENTITY_HRP).unwrap()).unwrap();
+        assert!(matches!(identity, PhoneIdentity::Pq(_)));
+        assert_eq!(identity.key_id(), "phonetpm-age-3f2a");
+        let (_, p256_recipient) = phone_key();
+        let p256_identity = PhoneIdentity::P256(Identity::new(p256_recipient, "k2".into()));
+
+        // A file for another age1pq recipient and us, with a foreign stanza in between.
+        let (_, other_pk) = XWingRejectNonContrib::gen_keypair();
+        let file = [
+            pq_wrap(&other_pk.to_bytes(), &[9; FILE_KEY_BYTES]),
+            Stanza { tag: "X25519".into(), args: vec!["abc".into()], body: vec![0; 32] },
+            pq_wrap(&recipient, &[9; FILE_KEY_BYTES]),
+        ];
+        let first = PhoneStanza::parse(&file[0]).unwrap().expect("pq stanza");
+        assert!(identity.matches(&first));
+        assert!(!p256_identity.matches(&first));
+        let candidates = pq_candidates(&file);
+        assert_eq!(candidates.len(), 2);
+        let fk = phone_unwrap(&sk, &candidates).expect("phone unwraps");
+        assert_eq!(file_key(&fk).unwrap().expose_secret(), &[9; FILE_KEY_BYTES]);
+        assert!(phone_unwrap(&sk, &candidates[..1]).is_none());
+
+        let mut bad = pq_wrap(&recipient, &[9; FILE_KEY_BYTES]);
+        bad.args.push("x".into());
+        assert!(PhoneStanza::parse(&bad).is_err());
+        assert!(pq_candidates(&[bad]).is_empty());
+        assert!(file_key(&[0; 32]).is_err());
     }
 }

@@ -9,7 +9,7 @@ use iroh::EndpointId;
 use tokio::net::UnixListener;
 use tracing::{error, info};
 
-use phonetpm::agekey::{Identity, Recipient};
+use phonetpm::agekey::{pq_recipient, Identity, PqIdentity, Recipient};
 use phonetpm::config::{self, Config};
 use phonetpm::control;
 use phonetpm::proto::{self, KeyInfo, KeyKind, Request, Response};
@@ -320,6 +320,9 @@ fn keys() -> Result<()> {
                 let recipient = Recipient::from_spki(&key.public_key)?;
                 println!("{}  {} ({})", recipient.encode(), key.label, key.id);
             }
+            KeyKind::AgePq => {
+                println!("{}  {} ({}, post-quantum)", pq_recipient(&key.public_key)?, key.label, key.id);
+            }
         }
     }
     Ok(())
@@ -332,13 +335,16 @@ fn identity(wanted: &str) -> Result<()> {
         .find(|k| k.id == wanted)
         .or_else(|| keys.iter().find(|k| k.label == wanted))
         .ok_or_else(|| anyhow!("no key with id or label {wanted:?}; see `phonetpm keys`"))?;
-    if key.kind != KeyKind::Age {
-        bail!("key {wanted:?} is an SSH key, not an age key");
-    }
-    let recipient = Recipient::from_spki(&key.public_key)?;
-    let identity = Identity::new(recipient.clone(), key.id.clone());
+    let (recipient, identity) = match key.kind {
+        KeyKind::Age => {
+            let recipient = Recipient::from_spki(&key.public_key)?;
+            (recipient.encode(), Identity::new(recipient, key.id.clone()).encode())
+        }
+        KeyKind::AgePq => (pq_recipient(&key.public_key)?, PqIdentity::new(key.id.clone()).encode()),
+        KeyKind::Ssh => bail!("key {wanted:?} is an SSH key, not an age key"),
+    };
     println!("# phonetpm key: {} ({})", key.label, key.id);
-    println!("# public key: {}", recipient.encode());
-    println!("{}", identity.encode());
+    println!("# public key: {recipient}");
+    println!("{identity}");
     Ok(())
 }

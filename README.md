@@ -7,7 +7,8 @@ the keys as:
 
 - an **ssh-agent** (`ecdsa-sha2-nistp256`), and
 - an **age plugin** (`age-plugin-phone`, `piv-p256` stanzas — the same format
-  as `age-plugin-yubikey` / `age-plugin-se`).
+  as `age-plugin-yubikey` / `age-plugin-se` — and age's native post-quantum
+  `mlkem768x25519` stanzas of `age1pq` recipients).
 
 Every signature and every decryption asks for a fingerprint on the phone.
 
@@ -82,7 +83,7 @@ access limited to people you would trust with the signing key.
    Linux (or `/tmp/phonetpm-$UID` without it), the per-user temp dir on macOS.
    The daemon and clients refuse the directory unless it is a real directory
    owned by you with mode 0700.
-5. `phonetpm keys` prints the SSH public key line and the age recipient.
+5. `phonetpm keys` prints the SSH public key line and the age recipients.
    `phonetpm identity <label>` prints an age identity file.
 
 ```sh
@@ -91,6 +92,15 @@ ssh host                                     # fingerprint on the phone
 age -r age1phone1... -o secret.age file      # encrypt (no phone needed)
 age -d -i phone.txt secret.age               # fingerprint on the phone
 ```
+
+A key of type "age post-quantum" is a standard age `mlkem768x25519`
+identity (ML-KEM-768 + X25519) held by the phone. Its `age1pq1...` recipient
+is native to age >= 1.3, so encrypting needs no plugin, and it mixes with
+other post-quantum recipients but, like those, not with classic ones. Use it
+for new files that must stay confidential against future quantum computers;
+existing `age1phone1...` files keep working with their key. Its stanzas do
+not name their recipient, so the phone is asked for every file that has an
+`mlkem768x25519` stanza, also if it turns out not to be for this key.
 
 `age-plugin-phone` must be on `PATH`; it talks to the daemon via
 `control.sock` next to the agent socket (override with `PHONETPM_SOCK`). The
@@ -199,6 +209,12 @@ service's `Sockets=`).
   or the compile SDK used here). The app still prompts for every request; the
   window is only a Keystore-level property. The phone checks that the host's
   ephemeral key is a valid P-256 point before the agreement.
+- A post-quantum age identity is stored encrypted with an AES-256-GCM
+  Keystore key (StrongBox when available) that needs a fingerprint per use,
+  bound to the request through a `Cipher` CryptoObject. The phone decrypts the
+  identity for one unwrap, tries the file's `mlkem768x25519` stanzas and
+  returns only the file key; the app wipes its copies of the identity
+  afterwards.
 - Transport identity is the iroh endpoint key (Ed25519, TLS 1.3). The phone
   keeps an allow-list of paired host endpoint ids; unknown peers get `Denied`
   without any UI, except `Pair` inside the pairing window. Approving a pairing

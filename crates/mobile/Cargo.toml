@@ -21,6 +21,10 @@ tokio.workspace = true
 parking_lot = "0.12"
 tracing = { version = "0.1", features = ["log"] }
 uniffi = { version = "0.32", features = ["cli"] }
+base64.workspace = true
+# Default features: X-Wing (mlkem + x25519), ChaCha20Poly1305, getrandom.
+hpke = { version = "0.15.2", features = ["hkdfsha2"] }
+zeroize = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
@@ -30,3 +34,4 @@ log = "0.4"
 [dev-dependencies]
 p256.workspace = true
 rand.workspace = true
+bech32.workspace = true

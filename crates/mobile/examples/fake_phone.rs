@@ -1,5 +1,6 @@
 //! In-memory stand-in for the Android app: runs the real iroh node with
-//! software P-256 keys and auto-approves everything. For smoke tests only.
+//! software P-256 and post-quantum age keys and auto-approves everything.
+//! For smoke tests only.
 //! Like the app's pairing window, pairing is open until the first host pairs;
 //! after that, unpaired peers are dropped right after the handshake.
 //!
@@ -12,11 +13,14 @@ use parking_lot::Mutex;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
 use p256::{PublicKey, SecretKey};
+use phonetpm_mobile::pq;
 use phonetpm_mobile::{Handler, KeyInfo, KeyKind, Node, Request, Response};
 
 struct FakeKey {
     info: KeyInfo,
     secret: SecretKey,
+    /// age `mlkem768x25519` identity of an `AgePq` key, else empty.
+    pq_identity: Vec<u8>,
 }
 
 struct FakePhone {
@@ -29,16 +33,24 @@ impl FakePhone {
         let mut rng = rand::thread_rng();
         let mut mk = |id: &str, label: &str, kind: KeyKind| {
             let secret = SecretKey::random(&mut rng);
-            let public_key = secret.public_key().to_public_key_der().unwrap().into_vec();
+            let (public_key, pq_identity) = match kind {
+                KeyKind::AgePq => {
+                    let key = pq::pq_generate();
+                    (key.recipient, key.identity)
+                }
+                _ => (secret.public_key().to_public_key_der().unwrap().into_vec(), Vec::new()),
+            };
             FakeKey {
                 info: KeyInfo { id: id.into(), label: label.into(), kind, public_key },
                 secret,
+                pq_identity,
             }
         };
         FakePhone {
             keys: vec![
                 mk("0123456789abcdef", "fake ssh", KeyKind::Ssh),
                 mk("fedcba9876543210", "fake age", KeyKind::Age),
+                mk("00112233445566ff", "fake age pq", KeyKind::AgePq),
             ],
             paired: Mutex::new(HashSet::new()),
         }
@@ -85,6 +97,19 @@ impl Handler for FakePhone {
                     Response::SharedSecret { secret: shared.raw_secret_bytes().to_vec() }
                 }
                 Some(_) => Response::Error { message: "not an agreement key".into() },
+                None => Response::UnknownKey,
+            },
+            Request::Unwrap { key_id, stanzas, .. } => match self.key(&key_id) {
+                Some(k) if k.info.kind == KeyKind::AgePq => {
+                    if !pq::pq_stanzas_valid(stanzas.clone()) {
+                        return Response::Error { message: "malformed stanza".into() };
+                    }
+                    match pq::pq_unwrap(k.pq_identity.clone(), stanzas) {
+                        Some(file_key) => Response::FileKey { file_key },
+                        None => Response::Undecryptable,
+                    }
+                }
+                Some(_) => Response::Error { message: "not a post-quantum age key".into() },
                 None => Response::UnknownKey,
             },
         }
