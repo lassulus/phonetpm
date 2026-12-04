@@ -29,6 +29,7 @@ uniffi::setup_scaffolding!();
 pub enum KeyKind {
     Ssh,
     Age,
+    SshMldsa44Ed25519,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -36,8 +37,10 @@ pub struct KeyInfo {
     pub id: String,
     pub label: String,
     pub kind: KeyKind,
-    /// SPKI DER of the P-256 public key.
+    /// See [`proto::KeyInfo::public_key`].
     pub public_key: Vec<u8>,
+    /// Where the private key lives, for display.
+    pub storage: String,
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -53,8 +56,8 @@ pub enum Request {
 pub enum Response {
     Paired { push_endpoint: Option<String> },
     Keys { keys: Vec<KeyInfo> },
-    /// ASN.1 DER ECDSA signature.
-    Signature { der: Vec<u8> },
+    /// See [`proto::Response::Signature`].
+    Signature { signature: Vec<u8> },
     /// 32-byte x-coordinate of the shared point.
     SharedSecret { secret: Vec<u8> },
     Denied,
@@ -92,12 +95,14 @@ impl From<Response> for proto::Response {
                         kind: match k.kind {
                             KeyKind::Ssh => proto::KeyKind::Ssh,
                             KeyKind::Age => proto::KeyKind::Age,
+                            KeyKind::SshMldsa44Ed25519 => proto::KeyKind::SshMldsa44Ed25519,
                         },
                         public_key: k.public_key,
+                        storage: k.storage,
                     })
                     .collect(),
             ),
-            Response::Signature { der } => proto::Response::Signature(der),
+            Response::Signature { signature } => proto::Response::Signature(signature),
             Response::SharedSecret { secret } => proto::Response::SharedSecret(secret),
             Response::Denied => proto::Response::Denied,
             Response::UnknownKey => proto::Response::UnknownKey,

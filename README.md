@@ -5,7 +5,8 @@ bound to your fingerprint. A small host daemon reaches the phone over
 [iroh](https://iroh.computer) (p2p QUIC, works off-LAN via relays) and exposes
 the keys as:
 
-- an **ssh-agent** (`ecdsa-sha2-nistp256`), and
+- an **ssh-agent** (`ecdsa-sha2-nistp256`, and the post-quantum hybrid
+  `ssh-mldsa44-ed25519` accepted by OpenSSH 10.6+), and
 - an **age plugin** (`age-plugin-phone`, `piv-p256` stanzas — the same format
   as `age-plugin-yubikey` / `age-plugin-se`).
 
@@ -82,7 +83,8 @@ access limited to people you would trust with the signing key.
    Linux (or `/tmp/phonetpm-$UID` without it), the per-user temp dir on macOS.
    The daemon and clients refuse the directory unless it is a real directory
    owned by you with mode 0700.
-5. `phonetpm keys` prints the SSH public key line and the age recipient.
+5. `phonetpm keys` prints the SSH public key lines, each after a `#` line
+   saying where its private key lives, and the age recipients.
    `phonetpm identity <label>` prints an age identity file.
 
 ```sh
@@ -112,8 +114,8 @@ app's History tab keeps the last 100 requests with host, key, description and
 outcome. If you deny an unlock, the plugin makes no further requests for that
 `age` run.
 
-Sign and unlock requests carry the description, so the host and the app need
-to be updated together.
+Sign and unlock requests carry the description, and key listings carry where
+each key lives, so the host and the app need to be updated together.
 
 ### Let the phone sleep (UnifiedPush)
 

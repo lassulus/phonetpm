@@ -6,8 +6,8 @@
 //! Framing is a big-endian `u32` byte length followed by a postcard-encoded
 //! message. The same framing is used on the host's local control socket.
 //!
-//! All public keys are X.509 `SubjectPublicKeyInfo` DER (P-256, uncompressed
-//! point). Signatures are ASN.1 DER `ECDSA-Sig-Value` over SHA-256 of `data`.
+//! Public keys and signatures are encoded per [`KeyKind`]: see
+//! [`KeyInfo::public_key`] and [`Response::Signature`].
 
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +86,9 @@ pub enum KeyKind {
     Ssh,
     /// ECDH P-256 key, exposed as an age `piv-p256` identity.
     Age,
+    /// ML-DSA-44 + Ed25519 composite signing key, exposed as
+    /// `ssh-mldsa44-ed25519` via ssh-agent.
+    SshMldsa44Ed25519,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,8 +98,12 @@ pub struct KeyInfo {
     /// Human label chosen on the phone.
     pub label: String,
     pub kind: KeyKind,
-    /// SPKI DER of the P-256 public key.
+    /// `Ssh`, `Age`: SPKI DER of the P-256 public key.
+    /// `SshMldsa44Ed25519`: ML-DSA-44 public key (1312 bytes) || Ed25519
+    /// public key (32 bytes).
     pub public_key: Vec<u8>,
+    /// Where the private key lives (e.g. StrongBox, TEE), for display.
+    pub storage: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,7 +112,7 @@ pub enum Request {
     /// allow the calling endpoint id; `host_name` is display-only.
     Pair { host_name: String },
     ListKeys,
-    /// Sign `data` with the P-256 key `key_id` (SHA256withECDSA).
+    /// Sign `data` with key `key_id`; see [`Response::Signature`].
     /// `description` is free text from the requester, shown on the phone.
     Sign { key_id: String, data: Vec<u8>, description: Option<String> },
     /// ECDH between key `key_id` and `peer_public_key` (SPKI DER). Returns the
@@ -122,6 +129,9 @@ pub enum Response {
     /// `push_endpoint`: see [`Response::PushEndpoint`].
     Paired { push_endpoint: Option<String> },
     Keys(Vec<KeyInfo>),
+    /// `Ssh`: ASN.1 DER `ECDSA-Sig-Value` over SHA-256 of `data`.
+    /// `SshMldsa44Ed25519`: ML-DSA-44 signature (2420 bytes) || Ed25519
+    /// signature (64 bytes), both over the composite message `M'` of `data`.
     Signature(Vec<u8>),
     SharedSecret(Vec<u8>),
     /// User declined on the phone, or the host is not paired.
