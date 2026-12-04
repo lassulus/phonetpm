@@ -1,5 +1,6 @@
 //! In-memory stand-in for the Android app: runs the real iroh node with
-//! software P-256 keys and auto-approves everything. For smoke tests only.
+//! software P-256 and ML-KEM keys and auto-approves everything. For smoke
+//! tests only.
 //! Like the app's pairing window, pairing is open until the first host pairs;
 //! after that, unpaired peers are dropped right after the handshake.
 //!
@@ -10,13 +11,17 @@ use std::collections::HashSet;
 use parking_lot::Mutex;
 
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
 use p256::{PublicKey, SecretKey};
+use phonetpm_mobile::tagpq;
 use phonetpm_mobile::{Handler, KeyInfo, KeyKind, Node, Request, Response};
 
 struct FakeKey {
     info: KeyInfo,
     secret: SecretKey,
+    /// ML-KEM-768 seed of an `AgeTagPq` key, else empty.
+    mlkem_seed: Vec<u8>,
 }
 
 struct FakePhone {
@@ -29,16 +34,25 @@ impl FakePhone {
         let mut rng = rand::thread_rng();
         let mut mk = |id: &str, label: &str, kind: KeyKind| {
             let secret = SecretKey::random(&mut rng);
-            let public_key = secret.public_key().to_public_key_der().unwrap().into_vec();
+            let (public_key, mlkem_seed) = match kind {
+                KeyKind::AgeTagPq => {
+                    let mlkem = tagpq::mlkem768_generate();
+                    let point = secret.public_key().to_encoded_point(false);
+                    ([mlkem.encapsulation_key, point.as_bytes().to_vec()].concat(), mlkem.seed)
+                }
+                _ => (secret.public_key().to_public_key_der().unwrap().into_vec(), Vec::new()),
+            };
             FakeKey {
                 info: KeyInfo { id: id.into(), label: label.into(), kind, public_key },
                 secret,
+                mlkem_seed,
             }
         };
         FakePhone {
             keys: vec![
                 mk("0123456789abcdef", "fake ssh", KeyKind::Ssh),
                 mk("fedcba9876543210", "fake age", KeyKind::Age),
+                mk("00112233445566ff", "fake age pq", KeyKind::AgeTagPq),
             ],
             paired: Mutex::new(HashSet::new()),
         }
@@ -87,8 +101,29 @@ impl Handler for FakePhone {
                 Some(_) => Response::Error { message: "not an agreement key".into() },
                 None => Response::UnknownKey,
             },
-            // No fake key unwraps whole stanzas.
-            Request::Unwrap { .. } => Response::UnknownKey,
+            Request::Unwrap { key_id, stanzas, .. } => match self.key(&key_id) {
+                Some(k) if k.info.kind == KeyKind::AgeTagPq => {
+                    let peers: Option<Vec<PublicKey>> = stanzas
+                        .iter()
+                        .map(|s| tagpq::tagpq_ephemeral_point(s.clone()).and_then(|p| PublicKey::from_sec1_bytes(&p).ok()))
+                        .collect();
+                    let Some(peers) = peers.filter(|p| !p.is_empty()) else {
+                        return Response::Error { message: "malformed stanza".into() };
+                    };
+                    let point = k.secret.public_key().to_encoded_point(false).as_bytes().to_vec();
+                    let file_key = stanzas.into_iter().zip(peers).find_map(|(stanza, peer)| {
+                        let shared = p256::ecdh::diffie_hellman(k.secret.to_nonzero_scalar(), peer.as_affine());
+                        let shared = shared.raw_secret_bytes().to_vec();
+                        tagpq::tagpq_unwrap(k.mlkem_seed.clone(), point.clone(), shared, stanza)
+                    });
+                    match file_key {
+                        Some(file_key) => Response::FileKey { file_key },
+                        None => Response::Undecryptable,
+                    }
+                }
+                Some(_) => Response::Error { message: "not a post-quantum age key".into() },
+                None => Response::UnknownKey,
+            },
         }
     }
 
