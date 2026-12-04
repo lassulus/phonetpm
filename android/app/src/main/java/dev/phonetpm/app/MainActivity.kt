@@ -324,6 +324,7 @@ private fun CreateKeyDialog(onDismiss: () -> Unit, onCreate: (String, KeyKind) -
                             when (k) {
                                 KeyKind.SSH -> "SSH (ECDSA P-256 signing)"
                                 KeyKind.AGE -> "age (ECDH P-256 decryption)"
+                                KeyKind.AGE_TAG_PQ -> "age post-quantum (ML-KEM-768 + P-256)"
                             }
                         )
                     }
